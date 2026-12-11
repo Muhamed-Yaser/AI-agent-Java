@@ -1,4 +1,4 @@
-package com.ai_agent.service.controller;
+package com.ai_agent.controller;
 
 import com.ai_agent.service.AppService;
 import org.springframework.web.bind.annotation.GetMapping;
