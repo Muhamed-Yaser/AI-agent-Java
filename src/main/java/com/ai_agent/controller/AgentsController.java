@@ -1,7 +1,7 @@
 package com.ai_agent.controller;
 
 import com.ai_agent.service.agent.AgentsService;
-import com.ai_agent.service.agent.AgentsService.AgentReply;
+import com.ai_agent.service.agent.AgentsService.LoopResult;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -18,7 +18,7 @@ public class AgentsController {
     }
 
     @PostMapping("/chat")
-    public AgentReply chat(@RequestBody ChatRequest body) {
+    public LoopResult chat(@RequestBody ChatRequest body) {
         return agentsService.talk(body.message());
     }
 
