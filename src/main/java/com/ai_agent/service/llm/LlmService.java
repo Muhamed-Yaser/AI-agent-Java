@@ -1,7 +1,7 @@
 
 package com.ai_agent.service.llm;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
@@ -61,6 +61,80 @@ public class LlmService {
         return turn.text() != null ? turn.text() : "";
     }
 
+    public String selectSkill(
+            String message,
+            List<Map<String, Object>> skillDefinitions
+    ) {
+
+        if (skillDefinitions == null || skillDefinitions.isEmpty()) {
+            return "none";
+        }
+
+        String skillsJson;
+
+        try {
+            skillsJson = objectMapper.writeValueAsString(skillDefinitions);
+        } catch (Exception ex) {
+            throw new IllegalStateException(
+                    "Failed to serialize skill definitions",
+                    ex
+            );
+        }
+
+        String selectorSystemPrompt = """
+                Choose the best skill for the user request.
+                Reply with ONLY the exact skill name, or "none" if no skill fits.
+                Do not add punctuation or extra text.
+                """;
+
+        String selectorUserPrompt = """
+                Available skills:
+                %s
+
+                User request:
+                %s
+                """.formatted(skillsJson, message);
+
+        List<Map<String, Object>> messages = List.of(
+                Map.of(
+                        "role", "system",
+                        "content", selectorSystemPrompt
+                ),
+                Map.of(
+                        "role", "user",
+                        "content", selectorUserPrompt
+                )
+        );
+
+        Map<String, Object> body = new LinkedHashMap<>();
+
+        body.put("model", model);
+        body.put("temperature", 0.0);
+        body.put("messages", messages);
+
+        GroqChatResponse response = restClient.post()
+                .uri("/chat/completions")
+                .body(body)
+                .retrieve()
+                .body(GroqChatResponse.class);
+
+        if (response == null
+                || response.choices() == null
+                || response.choices().isEmpty()
+                || response.choices().get(0).message() == null) {
+
+            return "none";
+        }
+
+        String content = response.choices().get(0).message().content();
+
+        if (content == null || content.isBlank()) {
+            return "none";
+        }
+
+        return content.trim();
+    }
+
     public ModelTurn stepWithTools(
             List<Map<String, Object>> messages,
             List<Map<String, Object>> tools,
@@ -87,7 +161,9 @@ public class LlmService {
 
         if (response == null
                 || response.choices() == null
-                || response.choices().isEmpty()) {
+                || response.choices().isEmpty()
+                || response.choices().get(0).message() == null) {
+
             throw new IllegalStateException("Empty response from Groq");
         }
 
@@ -98,7 +174,11 @@ public class LlmService {
         if (msg.tool_calls() != null) {
             for (RawToolCall raw : msg.tool_calls()) {
 
-                JsonNode parsedArgs = parseArguments(
+                if (raw == null || raw.function() == null) {
+                    throw new IllegalStateException("Invalid tool call from Groq");
+                }
+
+                Map<String, Object> parsedArgs = parseArguments(
                         raw.function().arguments()
                 );
 
@@ -113,14 +193,17 @@ public class LlmService {
         return new ModelTurn(msg.content(), calls);
     }
 
-    private JsonNode parseArguments(String rawJson) {
+    private Map<String, Object> parseArguments(String rawJson) {
 
         if (rawJson == null || rawJson.isBlank()) {
-            return objectMapper.createObjectNode();
+            return Map.of();
         }
 
         try {
-            return objectMapper.readTree(rawJson);
+            return objectMapper.readValue(
+                    rawJson,
+                    new TypeReference<Map<String, Object>>() {}
+            );
         } catch (Exception ex) {
             throw new IllegalArgumentException(
                     "Invalid tool arguments JSON",
@@ -132,7 +215,7 @@ public class LlmService {
     public record RequestedTool(
             String callId,
             String name,
-            JsonNode arguments
+            Map<String, Object> arguments
     ) {}
 
     public record ModelTurn(

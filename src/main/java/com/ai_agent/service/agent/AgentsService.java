@@ -4,9 +4,10 @@ package com.ai_agent.service.agent;
 import com.ai_agent.service.llm.LlmService;
 import com.ai_agent.service.llm.LlmService.ModelTurn;
 import com.ai_agent.service.llm.LlmService.RequestedTool;
+import com.ai_agent.service.skill.StoreSkill;
+import com.ai_agent.service.skill.StoreSkillRegistry;
 import com.ai_agent.service.tools.StoreToolExecutor;
 import com.ai_agent.service.tools.StoreTools;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
 
@@ -14,33 +15,52 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 @Service
 public class AgentsService {
 
-    private static final int MAX_STEPS = 5;
+    private static final int MAX_TOOL_CALLS = 5;
 
     private final LlmService llmService;
     private final StoreToolExecutor storeToolExecutor;
+    private final StoreSkillRegistry skillRegistry;
     private final ObjectMapper objectMapper;
 
     public AgentsService(
             LlmService llmService,
             StoreToolExecutor storeToolExecutor,
+            StoreSkillRegistry skillRegistry,
             ObjectMapper objectMapper
     ) {
         this.llmService = llmService;
         this.storeToolExecutor = storeToolExecutor;
+        this.skillRegistry = skillRegistry;
         this.objectMapper = objectMapper;
     }
 
     public LoopResult talk(String userMessage) {
 
+        String selectedName = llmService.selectSkill(
+                userMessage,
+                skillRegistry.getDefinitions()
+        );
+
+        Optional<StoreSkill> matchedSkill =
+                skillRegistry.findSkill(selectedName);
+
+        String resolvedSkill = matchedSkill
+                .map(StoreSkill::name)
+                .orElse("none");
+
+        String combinedSystemPrompt =
+                buildSystemInstructions(matchedSkill);
+
         List<Map<String, Object>> messages = new ArrayList<>();
 
         messages.add(Map.of(
                 "role", "system",
-                "content", AgentPrompt.STORE_SUPPORT_RULES
+                "content", combinedSystemPrompt
         ));
 
         messages.add(Map.of(
@@ -50,11 +70,12 @@ public class AgentsService {
 
         List<Map<String, Object>> tools = StoreTools.definitions();
 
-        int step = 0;
+        int toolCallsExecuted = 0;
+        int modelTurns = 0;
 
-        while (step < MAX_STEPS) {
+        while (true) {
 
-            step++;
+            modelTurns++;
 
             ModelTurn turn = llmService.stepWithTools(
                     messages,
@@ -68,7 +89,19 @@ public class AgentsService {
                         ? turn.text()
                         : "لم أتمكن من الحصول على رد.";
 
-                return new LoopResult(reply, step);
+                return new LoopResult(
+                        reply,
+                        resolvedSkill,
+                        modelTurns
+                );
+            }
+
+            if (toolCallsExecuted >= MAX_TOOL_CALLS) {
+                return new LoopResult(
+                        "تم الوصول إلى الحد الأقصى لتنفيذ الأدوات.",
+                        resolvedSkill,
+                        modelTurns
+                );
             }
 
             if (turn.toolCalls().size() != 1) {
@@ -81,6 +114,8 @@ public class AgentsService {
 
             Object toolResult = runStoreTool(call);
 
+            toolCallsExecuted++;
+
             Map<String, Object> assistantToolMsg = new LinkedHashMap<>();
 
             assistantToolMsg.put("role", "assistant");
@@ -92,7 +127,7 @@ public class AgentsService {
                             "type", "function",
                             "function", Map.of(
                                     "name", call.name(),
-                                    "arguments", call.arguments().toString()
+                                    "arguments", toJson(call.arguments())
                             )
                     )
             ));
@@ -105,20 +140,47 @@ public class AgentsService {
                     "content", toJson(toolResult)
             ));
         }
+    }
 
-        return new LoopResult(
-                "Max iterations reached",
-                step
+    private String buildSystemInstructions(
+            Optional<StoreSkill> matchedSkill
+    ) {
+
+        if (matchedSkill.isEmpty()) {
+            return AgentPrompt.STORE_SUPPORT_RULES;
+        }
+
+        StoreSkill skill = matchedSkill.get();
+
+        String skillMarkdown =
+                skillRegistry.loadInstructions(skill.name());
+
+        if (skillMarkdown.isBlank()) {
+            return AgentPrompt.STORE_SUPPORT_RULES;
+        }
+
+        return """
+                %s
+
+                Active Skill: %s
+                When to use: %s
+
+                %s
+                """.formatted(
+                AgentPrompt.STORE_SUPPORT_RULES,
+                skill.name(),
+                skill.description(),
+                skillMarkdown
         );
     }
 
     private Object runStoreTool(RequestedTool call) {
 
-        JsonNode arguments = call.arguments();
+        Map<String, Object> arguments = call.arguments();
 
-        if (arguments == null || !arguments.isObject()) {
+        if (arguments == null) {
             throw new IllegalArgumentException(
-                    "Tool arguments must be a JSON object"
+                    "Tool arguments cannot be null"
             );
         }
 
@@ -140,21 +202,28 @@ public class AgentsService {
         };
     }
 
-    private long getRequiredId(JsonNode arguments, String fieldName) {
+    private long getRequiredId(
+            Map<String, Object> arguments,
+            String fieldName
+    ) {
 
-        JsonNode value = arguments.get(fieldName);
+        Object value = arguments.get(fieldName);
 
-        if (value == null
-                || !value.isIntegralNumber()
-                || !value.canConvertToLong()
-                || value.asLong() <= 0) {
-
+        if (!(value instanceof Number number)) {
             throw new IllegalArgumentException(
-                    "Invalid or missing argument: " + fieldName
+                    "Missing or invalid argument: " + fieldName
             );
         }
 
-        return value.asLong();
+        long id = number.longValue();
+
+        if (id <= 0 || number.doubleValue() != id) {
+            throw new IllegalArgumentException(
+                    "Invalid argument: " + fieldName
+            );
+        }
+
+        return id;
     }
 
     private String toJson(Object data) {
@@ -163,11 +232,15 @@ public class AgentsService {
             return objectMapper.writeValueAsString(data);
         } catch (Exception ex) {
             throw new IllegalStateException(
-                    "Failed to serialize tool output",
+                    "Failed to serialize tool data",
                     ex
             );
         }
     }
 
-    public record LoopResult(String reply, int iterations) {}
+    public record LoopResult(
+            String reply,
+            String skill,
+            int iterations
+    ) {}
 }
