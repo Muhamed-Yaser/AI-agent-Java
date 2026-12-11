@@ -1,0 +1,27 @@
+HELP.md
+target/
+.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### IDE & Editor
+.idea/
+*.iws
+*.iml
+*.ipr
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+### Environment & Secrets
+.env
+.env.*
+*.local
+application-secret.properties
+application-secret.yml
+
+### OS
+.DS_Store
+Thumbs.db
