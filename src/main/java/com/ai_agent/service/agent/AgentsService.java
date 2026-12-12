@@ -4,6 +4,7 @@ package com.ai_agent.service.agent;
 import com.ai_agent.service.llm.LlmService;
 import com.ai_agent.service.llm.LlmService.ModelTurn;
 import com.ai_agent.service.llm.LlmService.RequestedTool;
+import com.ai_agent.service.memory.MemoryService;
 import com.ai_agent.service.skill.StoreSkill;
 import com.ai_agent.service.skill.StoreSkillRegistry;
 import com.ai_agent.service.tools.StoreToolExecutor;
@@ -25,22 +26,31 @@ public class AgentsService {
     private final LlmService llmService;
     private final StoreToolExecutor storeToolExecutor;
     private final StoreSkillRegistry skillRegistry;
+    private final MemoryService memoryService;
     private final ObjectMapper objectMapper;
 
     public AgentsService(
             LlmService llmService,
             StoreToolExecutor storeToolExecutor,
             StoreSkillRegistry skillRegistry,
+            MemoryService memoryService,
             ObjectMapper objectMapper
     ) {
         this.llmService = llmService;
         this.storeToolExecutor = storeToolExecutor;
         this.skillRegistry = skillRegistry;
+        this.memoryService = memoryService;
         this.objectMapper = objectMapper;
     }
 
-    public LoopResult talk(String userMessage) {
+    public LoopResult talk(String userMessage, String sessionId) {
 
+        String activeSessionId =
+                (sessionId == null || sessionId.isBlank())
+                        ? "default-session"
+                        : sessionId.trim();
+
+        // Select skill once before entering the agent loop.
         String selectedName = llmService.selectSkill(
                 userMessage,
                 skillRegistry.getDefinitions()
@@ -56,6 +66,15 @@ public class AgentsService {
         String combinedSystemPrompt =
                 buildSystemInstructions(matchedSkill);
 
+        // Load previous conversation context.
+        List<Map<String, Object>> recentHistory =
+                memoryService.loadRecentContext(activeSessionId);
+
+        Map<String, Object> incomingUserMsg = Map.of(
+                "role", "user",
+                "content", userMessage
+        );
+
         List<Map<String, Object>> messages = new ArrayList<>();
 
         messages.add(Map.of(
@@ -63,10 +82,12 @@ public class AgentsService {
                 "content", combinedSystemPrompt
         ));
 
-        messages.add(Map.of(
-                "role", "user",
-                "content", userMessage
-        ));
+        messages.addAll(recentHistory);
+        messages.add(incomingUserMsg);
+
+        // Store only messages created during this request.
+        List<Map<String, Object>> newMessages = new ArrayList<>();
+        newMessages.add(incomingUserMsg);
 
         List<Map<String, Object>> tools = StoreTools.definitions();
 
@@ -85,20 +106,49 @@ public class AgentsService {
 
             if (turn.toolCalls() == null || turn.toolCalls().isEmpty()) {
 
-                String reply = turn.text() != null
+                String finalReply = turn.text() != null
                         ? turn.text()
-                        : "لم أتمكن من الحصول على رد.";
+                        : "";
+
+                saveFinalReply(
+                        activeSessionId,
+                        finalReply,
+                        newMessages
+                );
 
                 return new LoopResult(
-                        reply,
+                        finalReply,
+                        activeSessionId,
                         resolvedSkill,
                         modelTurns
                 );
             }
 
+            // Maximum number of tool executions reached.
             if (toolCallsExecuted >= MAX_TOOL_CALLS) {
+
+                // Give the model one final turn without tools.
+                modelTurns++;
+
+                ModelTurn finalTurn = llmService.stepWithTools(
+                        messages,
+                        List.of(),
+                        "none"
+                );
+
+                String finalReply = finalTurn.text() != null
+                        ? finalTurn.text()
+                        : "تم الوصول إلى الحد الأقصى لتنفيذ الأدوات.";
+
+                saveFinalReply(
+                        activeSessionId,
+                        finalReply,
+                        newMessages
+                );
+
                 return new LoopResult(
-                        "تم الوصول إلى الحد الأقصى لتنفيذ الأدوات.",
+                        finalReply,
+                        activeSessionId,
                         resolvedSkill,
                         modelTurns
                 );
@@ -116,6 +166,7 @@ public class AgentsService {
 
             toolCallsExecuted++;
 
+            // Preserve the assistant tool-call message.
             Map<String, Object> assistantToolMsg = new LinkedHashMap<>();
 
             assistantToolMsg.put("role", "assistant");
@@ -133,13 +184,34 @@ public class AgentsService {
             ));
 
             messages.add(assistantToolMsg);
+            newMessages.add(assistantToolMsg);
 
-            messages.add(Map.of(
+            // Preserve the tool response.
+            Map<String, Object> toolOutputMsg = Map.of(
                     "role", "tool",
                     "tool_call_id", call.callId(),
                     "content", toJson(toolResult)
-            ));
+            );
+
+            messages.add(toolOutputMsg);
+            newMessages.add(toolOutputMsg);
         }
+    }
+
+    private void saveFinalReply(
+            String sessionId,
+            String finalReply,
+            List<Map<String, Object>> newMessages
+    ) {
+
+        Map<String, Object> assistantReplyMsg = Map.of(
+                "role", "assistant",
+                "content", finalReply
+        );
+
+        newMessages.add(assistantReplyMsg);
+
+        memoryService.appendMessages(sessionId, newMessages);
     }
 
     private String buildSystemInstructions(
@@ -232,7 +304,7 @@ public class AgentsService {
             return objectMapper.writeValueAsString(data);
         } catch (Exception ex) {
             throw new IllegalStateException(
-                    "Failed to serialize tool data",
+                    "Failed to serialize message data",
                     ex
             );
         }
@@ -240,6 +312,7 @@ public class AgentsService {
 
     public record LoopResult(
             String reply,
+            String sessionId,
             String skill,
             int iterations
     ) {}
